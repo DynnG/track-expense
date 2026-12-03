@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
@@ -20,10 +21,16 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
-from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, Numeric, String, UniqueConstraint, create_engine, delete, event, func, select, text
+from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, Numeric, String, UniqueConstraint, case, create_engine, delete, event, func, or_, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+# Native bearer sessions live in device secure storage and remain server-revocable.
+NATIVE_IDLE_SECONDS = 30 * 24 * 60 * 60
+NATIVE_MAX_SECONDS = 180 * 24 * 60 * 60
+WEB_IDLE_SECONDS = 1800
+WEB_MAX_SECONDS = 604800
 
 PRODUCTION = os.getenv('APP_ENV') == 'production'
 DATABASE_URL = os.getenv('DATABASE_URL', 'sqlite:///./track_expense.db')
@@ -214,7 +221,9 @@ def auth(request: Request, session: Session = Depends(db)):
     # bearer credential, or a native token from being accepted as a web cookie.
     current = session.get(LoginSession, digest(('native:' if native else '') + token)) if token and len(token) <= 128 else None
     now = int(time.time())
-    if current is None or now - current.touched > 1800 or now - current.created > 604800:
+    idle_limit = NATIVE_IDLE_SECONDS if native else WEB_IDLE_SECONDS
+    max_age = NATIVE_MAX_SECONDS if native else WEB_MAX_SECONDS
+    if current is None or now - current.touched > idle_limit or now - current.created > max_age:
         if current:
             session.delete(current)
             session.commit()
@@ -296,7 +305,7 @@ def new_session(session, user, response, old_token='', native=False):
     session.add(current)
     session.commit()
     if native:
-        return {'access_token': token, 'token_type': 'Bearer', 'profile': {'id': user.id, 'name': user.name, 'email': user.email}, 'expires_in': 604800, 'idle_timeout': 1800}
+        return {'access_token': token, 'token_type': 'Bearer', 'profile': {'id': user.id, 'name': user.name, 'email': user.email}, 'expires_in': NATIVE_MAX_SECONDS, 'idle_timeout': NATIVE_IDLE_SECONDS}
     response.set_cookie('track_session', token, httponly=True, secure=PRODUCTION, samesite='lax', max_age=604800, path='/')
     return profile(user, current)
 
@@ -415,6 +424,9 @@ def list_transactions(month: str, category_id: str = '', type: str = '', search:
         report_day(day)
         if day[:7] != month:
             raise HTTPException(422, 'The report day must be in the selected month.')
+        bounds = tracking_range(session, user)
+        if not bounds['range_start'] or not bounds['range_start'] <= day <= bounds['range_end']:
+            return {'items': [], 'total': 0, 'page': page}
         query = query.where(Transaction.transaction_date == day)
     total = session.scalar(select(func.count()).select_from(query.order_by(None).subquery()))
     return {'items': [tx_json(t) for t in session.scalars(query.offset((page - 1) * page_size).limit(page_size))], 'total': total, 'page': page}
@@ -507,24 +519,89 @@ def report_day(value: str):
     except ValueError:
         raise HTTPException(422, 'Choose a valid report date from 2000 through 2100.')
 
+def financial_today():
+    return datetime.now(ZoneInfo('Asia/Manila')).date()
+
+
+def tracking_range(session, user, month=None):
+    # API dates are validated on write. Skip malformed legacy dates without
+    # rewriting records or letting another user's history set this user's range.
+    query = select(func.min(Transaction.transaction_date)).where(Transaction.user_id == user.id, Transaction.amount > 0, Transaction.type.in_(('INCOME', 'EXPENSE')), Transaction.transaction_date >= '2000-01-01', Transaction.transaction_date <= '2100-12-31')
+    first = session.scalar(query)
+    while first:
+        try:
+            report_day(first)
+            break
+        except HTTPException:
+            first = session.scalar(query.where(Transaction.transaction_date > first))
+    today = financial_today().isoformat()
+    start, end = first, today if first and first <= today else None
+    if month is not None:
+        month_start, month_end = month_bounds(month)
+        start = max(first, month_start) if first else None
+        end = min(today, (date.fromisoformat(month_end) - timedelta(days=1)).isoformat()) if first else None
+    if start is None or end is None or start > end:
+        start, end = None, None
+    return {'tracking_start_date': first, 'today': today, 'range_start': start, 'range_end': end, 'timezone': 'Asia/Manila'}
+
+
+def calendar_days(start, end):
+    if not start or not end or start > end:
+        return []
+    current = date.fromisoformat(start)
+    last = date.fromisoformat(end)
+    return [(current + timedelta(days=offset)).isoformat() for offset in range((last - current).days + 1)]
+
+
+def balance_fields(session, user, start, income, expense):
+    # Derive carryover from the ledger, including history outside trend windows.
+    # No generated transaction, balance cache, or write occurs on a report read.
+    signed = case((Transaction.type == 'INCOME', Transaction.amount), else_=-Transaction.amount)
+    opening = session.scalar(select(func.sum(signed)).where(Transaction.user_id == user.id, Transaction.transaction_date < start)) or Decimal('0.00')
+    available = opening + income
+    return {'opening_balance': str(opening), 'available_balance': str(available), 'closing_balance': str(available - expense), 'net_change': str(income - expense)}
+
+
+def carryover_review(session, user, end):
+    # Description matches are clues only: never infer financial intent or exclude
+    # legitimate income. Show a visible warning until the owner reviews records.
+    clues = ('carryover', 'carry over', 'carry-over', 'carried over', 'opening balance', 'remaining balance', 'brought forward', 'balance forward', 'leftover', 'left over', 'last month', 'previous month')
+    predicate = [Transaction.user_id == user.id, Transaction.type == 'INCOME', Transaction.transaction_date < end, or_(*(Transaction.description.ilike('%' + clue + '%') for clue in clues))]
+    count, amount = session.execute(select(func.count(), func.sum(Transaction.amount)).where(*predicate)).one()
+    rows = session.scalars(select(Transaction).where(*predicate).order_by(Transaction.transaction_date, Transaction.id).limit(20)) if count else []
+    return {'count': count, 'amount': str(amount or Decimal('0.00')), 'items': [tx_json(item) for item in rows]}
+
+
+@app.get('/api/v1/reports/range')
+def report_range(month: str | None = None, user=Depends(auth), session: Session = Depends(db)):
+    return tracking_range(session, user, month)
+
+
 @app.get('/api/v1/reports/daily')
 def daily(day: str, user=Depends(auth), session: Session = Depends(db)):
     throttle(session, 'report:' + user.id, 30, 60)
     selected = report_day(day)
-    days = {(selected - timedelta(days=offset)).isoformat(): {'income': Decimal('0.00'), 'expense': Decimal('0.00'), 'count': 0} for offset in range(6, -1, -1)}
-    rows = session.execute(select(Transaction.transaction_date, Transaction.type, func.sum(Transaction.amount), func.count()).where(Transaction.user_id == user.id, Transaction.transaction_date >= next(iter(days)), Transaction.transaction_date <= day).group_by(Transaction.transaction_date, Transaction.type))
-    for key, kind, amount, count in rows:
-        days[key]['income' if kind == 'INCOME' else 'expense'] += amount
-        days[key]['count'] += count
-    current = days[day]
+    bounds = tracking_range(session, user)
+    state = 'no_records' if not bounds['range_start'] else 'before_tracking' if day < bounds['range_start'] else 'future' if day > bounds['today'] else 'available'
+    keys = calendar_days(max(bounds['range_start'], (selected - timedelta(days=6)).isoformat()), day) if state == 'available' else []
+    days = {key: {'income': Decimal('0.00'), 'expense': Decimal('0.00'), 'count': 0} for key in keys}
+    if keys:
+        rows = session.execute(select(Transaction.transaction_date, Transaction.type, func.sum(Transaction.amount), func.count()).where(Transaction.user_id == user.id, Transaction.transaction_date >= keys[0], Transaction.transaction_date <= day).group_by(Transaction.transaction_date, Transaction.type))
+        for key, kind, amount, count in rows:
+            if key in days:
+                days[key]['income' if kind == 'INCOME' else 'expense'] += amount
+                days[key]['count'] += count
+    current = days.get(day, {'income': Decimal('0.00'), 'expense': Decimal('0.00'), 'count': 0})
     previous_day = (selected - timedelta(days=1)).isoformat()
-    categories = session.execute(select(Transaction.category_id, func.sum(Transaction.amount)).where(Transaction.user_id == user.id, Transaction.type == 'EXPENSE', Transaction.transaction_date == day).group_by(Transaction.category_id).order_by(Transaction.category_id))
-    return {'date': day, 'income': str(current['income']), 'expense': str(current['expense']), 'balance': str(current['income'] - current['expense']), 'count': current['count'], 'previous': {'date': previous_day, 'income': str(days[previous_day]['income']), 'expense': str(days[previous_day]['expense'])}, 'days': [{'date': key, 'income': str(value['income']), 'expense': str(value['expense'])} for key, value in days.items()], 'breakdown': [{'category_id': key, 'amount': str(amount)} for key, amount in categories]}
+    previous = {'date': previous_day, 'income': str(days[previous_day]['income']), 'expense': str(days[previous_day]['expense'])} if previous_day in days else None
+    categories = session.execute(select(Transaction.category_id, func.sum(Transaction.amount)).where(Transaction.user_id == user.id, Transaction.type == 'EXPENSE', Transaction.transaction_date == day).group_by(Transaction.category_id).order_by(Transaction.category_id)) if keys else []
+    balances = balance_fields(session, user, day, current['income'], current['expense']) if keys else {key: '0.00' for key in ('opening_balance', 'available_balance', 'closing_balance', 'net_change')}
+    return {**bounds, **balances, 'state': state, 'date': day, 'income': str(current['income']), 'expense': str(current['expense']), 'balance': str(current['income'] - current['expense']), 'count': current['count'], 'carryover_review': carryover_review(session, user, (selected + timedelta(days=1)).isoformat()) if keys else {'count': 0, 'amount': '0.00', 'items': []}, 'previous': previous, 'days': [{'date': key, 'income': str(value['income']), 'expense': str(value['expense'])} for key, value in days.items()], 'breakdown': [{'category_id': key, 'amount': str(amount)} for key, amount in categories]}
 
 @app.get('/api/v1/reports/monthly')
 def monthly(month: str, user=Depends(auth), session: Session = Depends(db)):
     throttle(session, 'report:' + user.id, 30, 60)
-    _, end = month_bounds(month)
+    start, end = month_bounds(month)
     selected = date.fromisoformat(month + '-01')
     trends = []
     for offset in range(5, -1, -1):
@@ -545,7 +622,10 @@ def monthly(month: str, user=Depends(auth), session: Session = Depends(db)):
         day[field] += amount
     income, expense = trends[-1]['income'], trends[-1]['expense']
     result_trends = [{k: str(v) for k, v in t.items()} for t in trends]
-    return {'income': str(income), 'expense': str(expense), 'balance': str(income - expense), 'count': count, 'days': [{k: str(v) for k, v in d.items()} for d in by_day.values()], 'trends': result_trends, 'previous': result_trends[-2], 'breakdown': category_totals(session, user, month)}
+    bounds = tracking_range(session, user, month)
+    balances = balance_fields(session, user, start, income, expense)
+    daily_values = [{'date': key, 'income': str(by_day.get(key, {}).get('income', Decimal('0.00'))), 'expense': str(by_day.get(key, {}).get('expense', Decimal('0.00')))} for key in calendar_days(bounds['range_start'], bounds['range_end'])]
+    return {**bounds, **balances, 'income': str(income), 'expense': str(expense), 'balance': balances['closing_balance'], 'count': count, 'days': daily_values, 'trends': result_trends, 'previous': result_trends[-2], 'breakdown': category_totals(session, user, month), 'carryover_review': carryover_review(session, user, end)}
 
 @app.get('/api/v1/reports/categories')
 def category_report(month: str, user=Depends(auth), session: Session = Depends(db)):
@@ -561,7 +641,12 @@ def export(month: str | None = None, day: str | None = None, user=Depends(auth),
         query = transactions_query(user, day[:7]).where(Transaction.transaction_date == day)
     else:
         query = transactions_query(user, month)
-    rows = session.scalars(query).all()
+    bounds = tracking_range(session, user, month if day is None else None)
+    if bounds['range_start']:
+        query = query.where(Transaction.transaction_date >= bounds['range_start'], Transaction.transaction_date <= bounds['range_end'])
+        rows = session.scalars(query).all()
+    else:
+        rows = []
     names = {c.id: c.name for c in session.scalars(select(Category).where(Category.user_id == user.id))}
     buffer = io.StringIO()
     writer = csv.writer(buffer)

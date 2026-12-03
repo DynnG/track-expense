@@ -11,9 +11,12 @@ let onExpired = () => {};
 export function setExpiredHandler(handler: () => void) { onExpired = handler; return () => { onExpired = () => {}; }; }
 const STORAGE_KEY = 'track-expense.native-session';
 export async function restoreToken() {
-  const stored = Platform.OS === 'web' ? null : await SecureStore.getItemAsync(STORAGE_KEY);
-  const session = stored ? JSON.parse(stored) : null;
-  token = session?.origin === configured && typeof session.token === 'string' ? session.token : '';
+  if (Platform.OS === 'web') return !!token;
+  const stored = await SecureStore.getItemAsync(STORAGE_KEY);
+  let session: { origin?: unknown; token?: unknown } | null = null;
+  try { session = stored ? JSON.parse(stored) : null; }
+  catch { await clearToken(); return false; }
+  token = session && session.origin === configured && typeof session.token === 'string' ? session.token : '';
   return !!token;
 }
 export async function saveToken(value: string) {
@@ -36,7 +39,7 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
     const response = await fetch(base + '/api/v1' + path, { ...options, credentials: 'omit', signal: controller.signal, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}), ...options.headers } });
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
-      if (response.status === 401 && requestToken === token && !['/mobile/auth/login', '/mobile/auth/register'].includes(path)) onExpired();
+      if (response.status === 401 && requestToken === token && !['/mobile/auth/login', '/mobile/auth/register', '/mobile/auth/me'].includes(path)) onExpired();
       const fields = body.error?.fields ? Object.values(body.error.fields).join(' ') : '';
       throw new ApiError(fields || body.error?.message || 'This request failed. Please try again.', response.status);
     }

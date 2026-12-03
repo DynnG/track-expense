@@ -20,3 +20,5 @@
 @media(max-width:760px){.auth-page{grid-template-columns:1fr;gap:24px;padding:24px 18px;max-width:520px;align-content:center}.auth-intro .brand{margin-bottom:20px}.auth-intro h1{font-size:30px}.auth-intro>img{display:none}.auth-intro>p{margin-bottom:0}.auth-card{padding:24px}}
 
 .day-picker{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.day-picker input{font:inherit;color:var(--text,#263552);background:#f8faff;border:1px solid #dce2ec;border-radius:12px;padding:10px 12px;min-height:44px}.daily-report-caption{color:#68758b;margin:0 0 18px}.day-picker .icon-button{min-width:40px;min-height:44px}
+
+.balance-details{margin-bottom:20px;grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}.balance-details strong{font-size:1.5rem}.carryover-notice{padding:20px;margin-bottom:20px;border-color:#d9af5b}.carryover-notice p{line-height:1.6}.carryover-notice li{margin-top:8px}

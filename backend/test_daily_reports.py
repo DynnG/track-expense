@@ -21,8 +21,8 @@ def test_daily_totals_history_and_export_are_date_scoped_and_private():
         assert (report['income'], report['expense'], report['balance'], report['count']) == ('50.00', '0.30', '49.70', 3)
         assert report['breakdown'] == [{'category_id': category(a), 'amount': '0.30'}]
         assert report['previous'] == {'date': '2025-12-31', 'income': '0.00', 'expense': '10.00'}
-        assert len(report['days']) == 7
-        assert report['days'][0] == {'date': '2025-12-26', 'income': '0.00', 'expense': '0.00'}
+        assert len(report['days']) == 2
+        assert report['days'][0] == {'date': '2025-12-31', 'income': '0.00', 'expense': '10.00'}
         assert report['days'][-1] == {'date': '2026-01-01', 'income': '50.00', 'expense': '0.30'}
         download = a.get('/api/v1/reports/export?day=2026-01-01')
         assert download.status_code == 200
@@ -51,7 +51,8 @@ def test_daily_empty_dates_validation_and_authentication():
         account(client)
         empty = client.get('/api/v1/reports/daily?day=2024-03-01').json()
         assert (empty['income'], empty['expense'], empty['balance'], empty['count'], empty['breakdown']) == ('0.00', '0.00', '0.00', 0, [])
-        assert empty['previous']['date'] == '2024-02-29'
+        assert empty['previous'] is None
+        assert empty['state'] == 'no_records' and empty['days'] == []
         for day in ['2026-02-29', '2026-13-01', '20261029', '1999-12-31', '2101-01-01']:
             assert client.get('/api/v1/reports/daily', params={'day': day}).status_code == 422
             assert client.get('/api/v1/reports/export', params={'day': day}).status_code == 422

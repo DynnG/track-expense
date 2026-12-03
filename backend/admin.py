@@ -5,7 +5,7 @@ import secrets
 import time
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
-from backend.app import engine, User, RecoveryToken, RateBucket, LoginSession, AuditEvent, digest
+from backend.app import engine, User, RecoveryToken, RateBucket, LoginSession, AuditEvent, digest, NATIVE_IDLE_SECONDS, NATIVE_MAX_SECONDS
 
 parser = argparse.ArgumentParser()
 parser.add_argument('command', choices=['recovery-token', 'cleanup'])
@@ -28,6 +28,8 @@ with Session(engine) as db:
         now = int(time.time())
         db.execute(delete(RateBucket).where(RateBucket.expires < now))
         db.execute(delete(RecoveryToken).where(RecoveryToken.expires < now))
-        db.execute(delete(LoginSession).where((LoginSession.touched < now - 1800) | (LoginSession.created < now - 604800)))
+        # Session hashes do not encode transport. Use the longest retention here;
+        # auth() still enforces the shorter web expiry on every request.
+        db.execute(delete(LoginSession).where((LoginSession.touched < now - NATIVE_IDLE_SECONDS) | (LoginSession.created < now - NATIVE_MAX_SECONDS)))
         db.commit()
         print('Expired sessions, recovery tokens and rate counters cleaned.')

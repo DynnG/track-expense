@@ -171,9 +171,10 @@ def test_aggregated_reports_track_edits_deletes_and_month_boundaries():
             report = client.get('/api/v1/reports/monthly?month=2026-01').json()
         finally:
             event.remove(engine, 'before_cursor_execute', count_queries)
-        assert len(calls) == 2
-        assert all('GROUP BY' in query for query in calls)
-        assert report['expense'] == '0.30' and report['balance'] == '0.70' and report['count'] == 3
+        assert len(calls) == 5  # Bounded aggregates: trends, range, opening, categories, review.
+        assert sum('GROUP BY' in query for query in calls) == 2
+        assert not any('transactions.description,' in query for query in calls)
+        assert report['expense'] == '0.30' and report['balance'] == '-127.75' and report['net_change'] == '0.70' and report['opening_balance'] == '-128.45' and report['count'] == 3
         assert report['trends'][0]['month'] == '2025-08'
         assert report['previous']['expense'] == '5.00'
         assert report['days'][-1] == {'date': '2026-01-31', 'income': '0.00', 'expense': '0.30'}
@@ -243,7 +244,8 @@ def test_native_token_cannot_cross_accounts_or_be_substituted_for_web_cookie():
             assert cookie_only.get('/api/v1/auth/me').status_code == 401
         with Session(engine) as db:
             native = db.get(LoginSession, digest('native:' + token))
-            native.touched -= 1801
+            from backend.app import NATIVE_IDLE_SECONDS
+            native.touched -= NATIVE_IDLE_SECONDS + 1
             db.commit()
         assert b.get('/api/v1/mobile/auth/me', headers=headers).status_code == 401
 

@@ -5,32 +5,41 @@ import { api, ApiError, clearToken, restoreToken, saveToken, setExpiredHandler }
 export type User = { id: string; name: string; email: string };
 type SessionValue = { user: User | null; ready: boolean; restoreError: string; retry: () => Promise<void>; signIn: (email: string, password: string, name?: string) => Promise<void>; signOut: () => Promise<void> };
 const Context = createContext<SessionValue>(null!);
+const sessionKey = ['native-session'];
 export const useSession = () => useContext(Context);
 export function SessionProvider({ children }: { children: ReactNode }) {
   const query = useQueryClient();
-  const [override, setOverride] = useState<User | null | undefined>(undefined);
   const [storageError, setStorageError] = useState('');
-  const expire = useCallback(() => { setOverride(null); query.clear(); void clearToken().catch(() => setStorageError('Could not clear secure storage. Restart the app before signing in again.')); }, [query]);
+  const expire = useCallback(() => {
+    // Cancel requests from the expired identity before clearing private cached data.
+    void query.cancelQueries().then(async () => {
+      query.removeQueries({ predicate: item => item.queryKey[0] !== 'native-session' });
+      query.setQueryData(sessionKey, null);
+      try { await clearToken(); }
+      catch { setStorageError('Could not clear secure storage. Restart the app before signing in again.'); }
+    });
+  }, [query]);
   useEffect(() => setExpiredHandler(expire), [expire]);
-  const bootstrap = useQuery({ queryKey: ['native-session'], enabled: override === undefined, retry: false, staleTime: Infinity, queryFn: async () => {
+  const bootstrap = useQuery<User | null>({ queryKey: sessionKey, retry: false, networkMode: 'always', staleTime: Infinity, queryFn: async ({ signal }) => {
     if (!(await restoreToken())) return null;
-    try { return await api<User>('/mobile/auth/me'); }
-    catch (e) { if (e instanceof ApiError && e.status === 401) { await clearToken(); return null; } throw e; }
+    try { return await api<User>('/mobile/auth/me', { signal }); }
+    catch (error) {
+      if (error instanceof ApiError && error.status === 401) { await clearToken(); return null; }
+      // Network failures retain the saved credential and offer restoration retry.
+      throw error;
+    }
   } });
-  const user = override === undefined ? bootstrap.data ?? null : override;
-  const ready = override !== undefined || !bootstrap.isPending;
-  const restoreError = storageError || (override === undefined && bootstrap.error ? bootstrap.error.message : '');
   async function retry() { setStorageError(''); await bootstrap.refetch(); }
   async function signIn(email: string, password: string, name?: string) {
     const session = await api<{ access_token: string; profile: User }>(name === undefined ? '/mobile/auth/login' : '/mobile/auth/register', { method: 'POST', body: JSON.stringify({ email: email.trim(), password, ...(name === undefined ? {} : { name: name.trim() }) }) });
     try { await saveToken(session.access_token); } catch { throw new Error('Could not save the session in secure storage. Please retry.'); }
-    query.clear(); setOverride(session.profile);
+    await query.cancelQueries(); query.removeQueries({ predicate: item => item.queryKey[0] !== 'native-session' }); setStorageError(''); query.setQueryData(sessionKey, session.profile);
   }
   async function signOut() {
-    // Do not silently forget a live server credential when revocation fails.
+    // Keep the session available for retry if server revocation fails.
     try { await api('/mobile/auth/logout', { method: 'POST', body: '{}' }); }
-    catch (e) { if (!(e instanceof ApiError) || e.status !== 401) throw e; }
-    await clearToken(); query.clear(); setOverride(null);
+    catch (error) { if (!(error instanceof ApiError) || error.status !== 401) throw error; }
+    await clearToken(); await query.cancelQueries(); query.removeQueries({ predicate: item => item.queryKey[0] !== 'native-session' }); query.setQueryData(sessionKey, null);
   }
-  return <Context.Provider value={{ user, ready, restoreError, retry, signIn, signOut }}>{children}</Context.Provider>;
+  return <Context.Provider value={{ user: bootstrap.data ?? null, ready: !bootstrap.isPending, restoreError: storageError || bootstrap.error?.message || '', retry, signIn, signOut }}>{children}</Context.Provider>;
 }
